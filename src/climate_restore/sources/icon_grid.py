@@ -16,12 +16,13 @@ regular ``(…, lat, lon)`` array by fancy-indexing — cheap once the index exi
 
 from __future__ import annotations
 
-import bz2
 import os
 import re
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote, unquote
+from uuid import uuid4
 
 import numpy as np
 
@@ -29,9 +30,12 @@ from climate_restore.logging_setup import get_logger
 
 _log = get_logger(__name__)
 
-# Cell count of the operational global grid (R3B07). Used only as a sanity gate.
+# Operational global grid R3B07. An incorrect lattice would silently shift
+# every value selected by the cached nearest-neighbour indices.
 _R3B07_CELLS = 2_949_120
-_DWD_BASE = "https://opendata.dwd.de/weather/nwp/icon/grib"
+_R3B07_UUID = "a27b8de618c411e4820ab5b098c6a5c0"
+_DWD_PARAMETERS = "https://opendata.dwd.de/weather/nwp/v1/m/icon/p"
+_RUN_LINK = re.compile(r"""href=["'](\d{4}-\d{2}-\d{2}T\d{2}:00)/["']""")
 
 
 def cache_dir() -> Path:
@@ -58,22 +62,31 @@ class Remap:
 
 # --- cell coordinates ------------------------------------------------------
 
-def _decode_grib_values(path: Path) -> np.ndarray:
-    """Read the single message's ``values`` array from a GRIB file."""
+def _decode_grib_values(data: bytes) -> np.ndarray:
+    """Read one plain GRIB2 coordinate field on the R3B07 grid."""
     from eccodes import (
-        codes_grib_new_from_file,
+        codes_get,
         codes_get_array,
+        codes_new_from_message,
         codes_release,
     )
 
-    with open(path, "rb") as fh:
-        gid = codes_grib_new_from_file(fh)
-        if gid is None:
-            raise ValueError(f"no GRIB message in {path}")
-        try:
-            return np.asarray(codes_get_array(gid, "values"), dtype="f8")
-        finally:
-            codes_release(gid)
+    if (
+        len(data) < 20 or data[:4] != b"GRIB" or data[7] != 2
+        or int.from_bytes(data[8:16], "big") != len(data) or not data.endswith(b"7777")
+    ):
+        raise ValueError("expected one complete GRIB2 ICON coordinate field")
+    gid = codes_new_from_message(data)
+    try:
+        grid_uuid = codes_get(gid, "uuidOfHGrid")
+        if grid_uuid != _R3B07_UUID:
+            raise ValueError(f"expected ICON R3B07 grid {_R3B07_UUID}, got {grid_uuid}")
+        values = np.asarray(codes_get_array(gid, "values"), dtype="f8")
+        if values.size != _R3B07_CELLS or not np.isfinite(values).all():
+            raise ValueError(f"invalid ICON R3B07 coordinate array, count={values.size}")
+        return values
+    finally:
+        codes_release(gid)
 
 
 def _http_get(url: str, timeout: float) -> bytes:
@@ -82,51 +95,43 @@ def _http_get(url: str, timeout: float) -> bytes:
 
 
 def _find_clatclon_urls() -> tuple[str, str]:
-    """Locate a currently-published CLAT/CLON pair on the DWD server.
+    """Locate the newest common CLAT/CLON run published by DWD v1."""
+    by_field = {}
+    for field in ("CLAT", "CLON"):
+        listing = _http_get(f"{_DWD_PARAMETERS}/{field}/r/", timeout=30.0)
+        by_field[field] = set(_RUN_LINK.findall(unquote(listing.decode("utf-8", "replace"))))
+    latest = max(by_field["CLAT"] & by_field["CLON"], default=None)
+    if latest is None:
+        raise RuntimeError("could not locate a common CLAT/CLON run in DWD ICON v1")
+    suffix = f"r/{quote(latest, safe='-T')}/s/PT000H00M.grib2"
+    return f"{_DWD_PARAMETERS}/CLAT/{suffix}", f"{_DWD_PARAMETERS}/CLON/{suffix}"
 
-    The files are time-invariant (same grid every run), so any available cycle
-    works; we scan cycles for the first one that has both.
-    """
-    for cc in ("00", "06", "12", "18"):
-        urls = {}
-        for var in ("clat", "clon"):
-            try:
-                text = _http_get(f"{_DWD_BASE}/{cc}/{var}/", timeout=30.0).decode(
-                    "utf-8", "replace"
-                )
-            except OSError:
-                break
-            m = re.search(
-                rf'icon_global_icosahedral_time-invariant_\d+_{var.upper()}\.grib2\.bz2',
-                text,
-            )
-            if not m:
-                break
-            urls[var] = f"{_DWD_BASE}/{cc}/{var}/{m.group(0)}"
-        if len(urls) == 2:
-            return urls["clat"], urls["clon"]
-    raise RuntimeError("could not locate CLAT/CLON on the DWD open-data server")
+
+def _save_cache(path: Path, **arrays: np.ndarray) -> None:
+    # Parallel decode workers can build the same missing cache. Readers must
+    # see a complete archive even if another worker is still writing its copy.
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    stream = temporary.open("xb")
+    try:
+        with stream:
+            np.savez(stream, **arrays)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_cell_coords() -> tuple[np.ndarray, np.ndarray]:
     """Return (clat, clon) cell centres in degrees, downloading once + caching."""
     npz = cache_dir() / "cell_coords_r3b07.npz"
     if npz.is_file():
-        d = np.load(npz)
-        return d["clat"], d["clon"]
+        with np.load(npz) as cached:
+            return cached["clat"], cached["clon"]
 
     _log.info("icon_grid_download_coords", dest=str(npz))
     clat_url, clon_url = _find_clatclon_urls()
-    coords = {}
-    for name, url in (("clat", clat_url), ("clon", clon_url)):
-        tmp = cache_dir() / f"{name}.grib2"
-        tmp.write_bytes(bz2.decompress(_http_get(url, timeout=120.0)))
-        coords[name] = _decode_grib_values(tmp)
-        tmp.unlink(missing_ok=True)
-    clat, clon = coords["clat"], coords["clon"]
-    if clat.size != clon.size:
-        raise ValueError(f"CLAT/CLON size mismatch: {clat.size} vs {clon.size}")
-    np.savez(npz, clat=clat, clon=clon)
+    clat = _decode_grib_values(_http_get(clat_url, timeout=120.0))
+    clon = _decode_grib_values(_http_get(clon_url, timeout=120.0))
+    _save_cache(npz, clat=clat, clon=clon)
     _log.info("icon_grid_coords_ready", cells=int(clat.size))
     return clat, clon
 
@@ -156,8 +161,8 @@ def build_remap(
     key = f"remap_{west}_{east}_{south}_{north}_{res}.npz"
     npz = cache_dir() / key
     if npz.is_file():
-        d = np.load(npz)
-        return Remap(lats=d["lats"], lons=d["lons"], index=d["index"])
+        with np.load(npz) as cached:
+            return Remap(lats=cached["lats"], lons=cached["lons"], index=cached["index"])
 
     clat, clon = load_cell_coords()
     # Target grid (ascending), inclusive of the north/east edge.
@@ -178,7 +183,7 @@ def build_remap(
     _, nn = tree.query(_lonlat_to_xyz(glat.ravel(), glon.ravel()))
     index = src_idx[nn].astype("i8")  # map back to full cell index
 
-    np.savez(npz, lats=lats, lons=lons, index=index)
+    _save_cache(npz, lats=lats, lons=lons, index=index)
     _log.info(
         "icon_remap_built", bbox=bbox, res=res,
         target=f"{lats.size}x{lons.size}", src_cells=int(src_idx.size),

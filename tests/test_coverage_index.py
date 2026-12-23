@@ -85,30 +85,44 @@ def test_concurrent_updates_are_serialized(tmp_path):
     assert snapshot(tmp_path)[1]['t2m'][2] == 8
 
 
-def test_write_dataset_withdraws_failed_rewrite_and_can_repair_index(tmp_path, monkeypatch):
+def test_write_dataset_preserves_existing_on_failed_rewrite_and_can_repair_index(tmp_path, monkeypatch):
     from climate_restore import processor, coverage_index
     from climate_restore.config import ZarrOptions
     store = tmp_path / 'demo/20261023_00z_demo.zarr'
-    ds = xr.Dataset({'t2m': ('step', [280.])})
+    ds_v1 = xr.Dataset({'t2m': ('step', [280.])})
+    ds_v2 = xr.Dataset({'u10': ('step', [5.0, 6.0])})
     rebuild(tmp_path, 'demo')
-    processor.write_dataset(ds, store, fmt='zarr', zarr_options=ZarrOptions())
+    processor.write_dataset(ds_v1, store, fmt='zarr', zarr_options=ZarrOptions())
     assert snapshot(tmp_path)[0][1] == 1
+    assert set(snapshot(tmp_path)[1]) == {'t2m'}
+
+    # Truncation during staging must leave existing store AND coverage index intact.
     monkeypatch.setattr(processor, '_verify_zarr_chunks', lambda _: ['missing chunk'])
     with pytest.raises(processor.ChunkIntegrityError):
-        processor.write_dataset(ds, store, fmt='zarr', zarr_options=ZarrOptions())
-    assert snapshot(tmp_path)[0][1] == 0
-    assert not store.exists()
+        processor.write_dataset(ds_v2, store, fmt='zarr', zarr_options=ZarrOptions())
+    assert snapshot(tmp_path)[0][1] == 1
+    assert set(snapshot(tmp_path)[1]) == {'t2m'}
+    assert (store / '.zmetadata').is_file()
+    with xr.open_zarr(store, consolidated=True) as existing:
+        assert list(existing.data_vars) == ['t2m']
+    assert not [p for p in store.parent.iterdir() if p.name.startswith(('.staging_', '.old_'))]
+
+    # Once staging & swap succeed, an index write error keeps the new store on disk
+    # and a follow-up update_store repairs the index without re-decoding GRIB.
     monkeypatch.setattr(processor, '_verify_zarr_chunks', lambda _: [])
     publish = coverage_index.update_store
     def fail(_):
         raise OSError('index disk temporarily unavailable')
     monkeypatch.setattr(coverage_index, 'update_store', fail)
     with pytest.raises(OSError, match='index disk'):
-        processor.write_dataset(ds, store, fmt='zarr', zarr_options=ZarrOptions())
+        processor.write_dataset(ds_v2, store, fmt='zarr', zarr_options=ZarrOptions())
     assert (store / '.zmetadata').exists()
+    with xr.open_zarr(store, consolidated=True) as published:
+        assert list(published.data_vars) == ['u10']
     monkeypatch.setattr(coverage_index, 'update_store', publish)
     publish(store)  # scan skip / history resume retries publication without decoding GRIB
     assert snapshot(tmp_path)[0][1] == 1
+    assert set(snapshot(tmp_path)[1]) == {'u10'}
     monkeypatch.setattr(coverage_index, '_definitions', lambda _: pytest.fail('unchanged retry parsed metadata'))
     assert publish(store) is False
 

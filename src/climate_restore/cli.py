@@ -20,6 +20,7 @@ from .manifest import Manifest, load_manifest, verify
 from .processor import (
     DEFAULT_BBOX,
     DEFAULT_WORKERS,
+    cleanup_stale_orphans,
     format_suffix,
     process_init,
 )
@@ -176,9 +177,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
 def _output_complete(out_path: Path, fmt: OutputFormat, zarr_options: ZarrOptions) -> bool:
     """Has ``out_path`` already been fully written?
 
-    The processor writes in place (``_remove_output`` + ``to_zarr``/``to_netcdf``),
-    so a crash mid-write can leave a *partial* store. We therefore key off a
-    "done last" marker rather than mere existence:
+    ``write_dataset`` stages into a hidden sibling and publishes atomically,
+    while this check still keys off a "done last" marker as defense-in-depth
+    against legacy or externally interrupted stores:
 
     - zarr + ``consolidated`` (the job default): ``.zmetadata`` is written last
       by xarray's consolidation pass, so its presence means the store is whole.
@@ -217,6 +218,21 @@ def _output_fresh(
         return False
 
 
+def _cleanup_scan_orphans(output_dir: Path, *, source: str | None) -> None:
+    """Reclaim stale ``.staging_*`` / ``.old_*`` orphans under ``output_dir``."""
+    if not output_dir.is_dir():
+        return
+    if source:
+        target = output_dir / source
+        if target.is_dir() and not target.is_symlink():
+            cleanup_stale_orphans(target)
+        return
+    for child in sorted(output_dir.iterdir()):
+        if child.name.startswith((".", "_")) or child.is_symlink() or not child.is_dir():
+            continue
+        cleanup_stale_orphans(child)
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     """One-shot, idempotent sweep over every manifest under the download root.
 
@@ -234,6 +250,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     download_root = (Path(args.download_root) if args.download_root else job.download_root).resolve()
     output_dir = (Path(args.output_dir) if args.output_dir else job.output_dir).resolve()
     output_format = args.output_format or job.output_format
+    _cleanup_scan_orphans(output_dir, source=args.source)
     manifests = discover_manifests(download_root, source=args.source)
     _log.info(
         "scan_start",

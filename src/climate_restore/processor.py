@@ -19,10 +19,16 @@ varies between GFS / AIFS / HRRR / ... lives in the adapter.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import math
+import os
+import secrets
 import shutil
+import stat
 import sys
+import time
 import warnings
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -47,6 +53,24 @@ DEFAULT_BBOX: tuple[float, float, float, float] = (70.0, 140.0, 15.0, 55.0)
 
 # Suffix per format; ``.zarr`` is a directory store, ``.nc`` a single file.
 _FORMAT_SUFFIX: dict[str, str] = {"netcdf": ".nc", "zarr": ".zarr"}
+
+# Hidden sibling prefixes for staging writes and fallback rename backups.
+# Both start with "." so Catalog, coverage_index, coverage_index_maintain,
+# and restore scanners ignore them.
+_STAGING_PREFIX = ".staging_"
+_OLD_BACKUP_PREFIX = ".old_"
+
+DEFAULT_STALE_ORPHAN_SECONDS: float = 2 * 3600.0
+DEFAULT_MAX_ORPHAN_REMOVALS: int = 32
+
+# Linux renameat2(2) UAPI constants (architecture-independent on Linux).
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+_RENAME_EXCHANGE_UNSUPPORTED_ERRNOS = frozenset(
+    err
+    for name in ("ENOSYS", "EINVAL", "EOPNOTSUPP", "ENOTSUP")
+    if (err := getattr(errno, name, None)) is not None
+)
 
 
 def format_suffix(fmt: OutputFormat) -> str:
@@ -202,7 +226,10 @@ def _remove_output(out_path: Path) -> None:
     Files are unlinked; ``.zarr`` directories are removed recursively. Any
     other directory is refused to avoid wiping unrelated content.
     """
-    if not out_path.exists():
+    if not out_path.exists() and not out_path.is_symlink():
+        return
+    if out_path.is_symlink():
+        out_path.unlink()
         return
     if out_path.is_dir():
         if out_path.suffix != ".zarr":
@@ -212,6 +239,217 @@ def _remove_output(out_path: Path) -> None:
         shutil.rmtree(out_path)
     else:
         out_path.unlink()
+
+
+def _cleanup_path(path: Path) -> None:
+    """Remove a temporary staging/backup path (directory, file, or symlink)."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _validate_target_path(out_path: Path, *, fmt: OutputFormat) -> None:
+    """Refuse unsafe overwrites (symlinks or non-zarr directories) up front."""
+    if out_path.is_symlink():
+        raise RuntimeError(f"refusing to replace symlink: {out_path}")
+    if not out_path.exists():
+        return
+    if fmt == "zarr":
+        if out_path.is_dir() and out_path.suffix != ".zarr":
+            raise RuntimeError(
+                f"refusing to remove non-zarr directory: {out_path}"
+            )
+    elif fmt == "netcdf":
+        if out_path.is_dir():
+            raise RuntimeError(
+                f"refusing to overwrite directory with netcdf file: {out_path}"
+            )
+
+
+def _sibling_temp_path(out_path: Path, prefix: str) -> Path:
+    """Build a hidden sibling path in ``out_path.parent`` for atomic swap.
+
+    Strips leading dots from ``out_path.name`` so already-hidden targets
+    (e.g. ``.gefs-control-*.zarr``) keep a clean single-dot prefix.
+    """
+    base = out_path.name.lstrip(".") or "store"
+    if len(base) > 180:
+        base = base[-180:]
+    return out_path.parent / f"{prefix}{os.getpid()}_{secrets.token_hex(6)}_{base}"
+
+
+def _create_staging_dir(out_path: Path) -> Path:
+    """Atomically reserve an empty hidden sibling staging dir with umask perms."""
+    for _ in range(16):
+        candidate = _sibling_temp_path(out_path, _STAGING_PREFIX)
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not allocate unique staging dir for {out_path}")
+
+
+def _is_orphan_name(name: str) -> bool:
+    return name.startswith(_STAGING_PREFIX) or name.startswith(_OLD_BACKUP_PREFIX)
+
+
+def cleanup_stale_orphans(
+    parent: Path,
+    *,
+    max_age_seconds: float = DEFAULT_STALE_ORPHAN_SECONDS,
+    max_removals: int = DEFAULT_MAX_ORPHAN_REMOVALS,
+    now: float | None = None,
+) -> list[Path]:
+    """Remove stale ``.staging_*`` / ``.old_*`` entries older than ``max_age_seconds``.
+
+    Inspects direct children of ``parent`` only (non-recursive), ignores
+    symlinks and non-matching entries, and bounds work to at most
+    ``max_removals`` oldest stale entries per invocation.
+    """
+    parent = Path(parent)
+    if max_removals <= 0 or not parent.is_dir():
+        return []
+    cutoff = (time.time() if now is None else now) - max_age_seconds
+    try:
+        entries = list(os.scandir(parent))
+    except OSError as exc:
+        _log.warning("orphan_scan_failed", directory=str(parent), error=str(exc))
+        return []
+
+    candidates: list[tuple[float, Path, bool]] = []
+    for entry in entries:
+        if not _is_orphan_name(entry.name):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _log.warning("orphan_stat_failed", path=entry.path, error=str(exc))
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if st.st_mtime < cutoff:
+            candidates.append((st.st_mtime, Path(entry.path), stat.S_ISDIR(st.st_mode)))
+
+    candidates.sort(key=lambda item: item[0])
+    removed: list[Path] = []
+    for _mtime, path, is_dir in candidates[:max_removals]:
+        try:
+            if is_dir:
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            removed.append(path)
+            _log.info("orphan_removed", path=str(path))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _log.warning("orphan_remove_failed", path=str(path), error=str(exc))
+    return removed
+
+
+def _try_rename_exchange(staging: Path, out_path: Path) -> bool:
+    """Attempt Linux zero-gap directory swap via ``renameat2(RENAME_EXCHANGE)``.
+
+    Returns ``True`` if ``staging`` and ``out_path`` were exchanged (so
+    ``staging`` now points to the previous store), or ``False`` when
+    ``renameat2`` / ``RENAME_EXCHANGE`` is unsupported on the current platform
+    or filesystem. Raises ``OSError`` on unexpected syscall failures.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+    except OSError:
+        return False
+    if renameat2 is None:
+        return False
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(staging),
+        _AT_FDCWD,
+        os.fsencode(out_path),
+        _RENAME_EXCHANGE,
+    )
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in _RENAME_EXCHANGE_UNSUPPORTED_ERRNOS:
+        return False
+    raise OSError(err, os.strerror(err), str(staging), None, str(out_path))
+
+
+def _publish_zarr_dir(staging: Path, out_path: Path) -> None:
+    """Publish staged Zarr dir ``staging`` into ``out_path`` without symlinks.
+
+    - Fresh publish (``out_path`` absent): single ``os.rename``.
+    - Overwrite on Linux with ``renameat2(RENAME_EXCHANGE)``: zero-gap swap,
+      then remove the swapped-out old store now sitting at ``staging``.
+    - Portable fallback (macOS / unsupported fs): move ``out_path`` to a hidden
+      sibling backup, rename ``staging`` into ``out_path`` (rolling back the
+      backup if the second rename fails), then remove the backup.
+    """
+    if not out_path.exists():
+        try:
+            os.rename(staging, out_path)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            # Target appeared concurrently; fall through to atomic swap.
+
+    try:
+        exchanged = _try_rename_exchange(staging, out_path)
+    except FileNotFoundError:
+        if staging.exists() and not out_path.exists():
+            os.rename(staging, out_path)
+            return
+        raise
+
+    if exchanged:
+        # ``out_path`` is already live; ``staging`` now holds the old store.
+        try:
+            _cleanup_path(staging)
+        except OSError as exc:
+            _log.warning("old_store_cleanup_failed", path=str(staging), error=str(exc))
+        return
+
+    old_backup = _sibling_temp_path(out_path, _OLD_BACKUP_PREFIX)
+    os.rename(out_path, old_backup)
+    try:
+        os.rename(staging, out_path)
+    except BaseException:
+        try:
+            if not out_path.exists() and old_backup.exists():
+                os.rename(old_backup, out_path)
+        except OSError as rollback_exc:
+            _log.error(
+                "publish_rollback_failed",
+                backup=str(old_backup),
+                out_path=str(out_path),
+                error=str(rollback_exc),
+            )
+        raise
+
+    try:
+        _cleanup_path(old_backup)
+    except OSError as exc:
+        _log.warning("old_store_cleanup_failed", path=str(old_backup), error=str(exc))
 
 
 def _clear_chunk_encoding(ds: xr.Dataset) -> None:
@@ -288,47 +526,65 @@ def write_dataset(
     fmt: OutputFormat = "netcdf",
     zarr_options: ZarrOptions | None = None,
 ) -> None:
-    """Persist ``ds`` as NetCDF4 or Zarr, replacing any prior output.
+    """Persist ``ds`` as NetCDF4 or Zarr via hidden staging + atomic swap.
 
+    Existing outputs and their coverage index entries remain untouched while
+    staging and integrity checks run; failures remove only the staging path.
     For Zarr the dataset is rechunked according to ``zarr_options.chunks``
     (defaulting to ``ZarrOptions()``), compressed per ``zarr_options``, and
     optionally consolidated for fast metadata reads.
     """
+    if fmt not in _FORMAT_SUFFIX:
+        raise ValueError(f"unknown output_format: {fmt!r}")
+
+    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if fmt == "zarr":
-        from climate_restore.coverage_index import remove_store
-        remove_store(out_path)
-    _remove_output(out_path)
+    _validate_target_path(out_path, fmt=fmt)
+    cleanup_stale_orphans(out_path.parent)
 
     if fmt == "netcdf":
-        ds.to_netcdf(out_path, engine="netcdf4")
+        staging = _sibling_temp_path(out_path, _STAGING_PREFIX)
+        try:
+            ds.to_netcdf(staging, engine="netcdf4")
+            os.replace(staging, out_path)
+        except BaseException:
+            try:
+                _cleanup_path(staging)
+            except OSError as cleanup_exc:
+                _log.warning("staging_cleanup_failed", path=str(staging), error=str(cleanup_exc))
+            raise
         return
 
-    if fmt == "zarr":
-        opts = zarr_options or ZarrOptions()
-        _clear_chunk_encoding(ds)
-        encoding = _build_zarr_encoding(ds, opts)
+    opts = zarr_options or ZarrOptions()
+    _clear_chunk_encoding(ds)
+    encoding = _build_zarr_encoding(ds, opts)
+    staging = _create_staging_dir(out_path)
+    try:
         ds.to_zarr(
-            out_path,
+            staging,
             mode="w",
             consolidated=opts.consolidated,
             zarr_format=opts.zarr_format,
             encoding=encoding,
         )
-        # 写后 chunk 完整性校验:截断(部分 chunk 没落盘)→ 删库 + 报错,
-        # 让上层重切,绝不把损坏库留成"已完成"(下游读到静默 NaN 或 500)。
-        truncated = _verify_zarr_chunks(out_path)
+        # 写后 chunk 完整性校验:截断(部分 chunk 没落盘)→ 删 staging + 报错,
+        # 绝不触碰已有 out_path 及其覆盖索引,也不把损坏库发布成"已完成"。
+        truncated = _verify_zarr_chunks(staging)
         if truncated:
-            _remove_output(out_path)
             raise ChunkIntegrityError(
                 f"{out_path.name} zarr 写入截断(部分 chunk 缺失),已删除待重切: "
                 + "; ".join(truncated)
             )
-        from climate_restore.coverage_index import update_store
-        update_store(out_path)
-        return
+        _publish_zarr_dir(staging, out_path)
+    except BaseException:
+        try:
+            _cleanup_path(staging)
+        except OSError as cleanup_exc:
+            _log.warning("staging_cleanup_failed", path=str(staging), error=str(cleanup_exc))
+        raise
 
-    raise ValueError(f"unknown output_format: {fmt!r}")
+    from climate_restore.coverage_index import update_store
+    update_store(out_path)
 
 
 class ChunkIntegrityError(RuntimeError):

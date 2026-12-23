@@ -24,6 +24,7 @@ import errno
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -80,6 +81,19 @@ def format_suffix(fmt: OutputFormat) -> str:
         raise ValueError(f"unknown output_format: {fmt!r}") from e
 
 _log = get_logger(__name__)
+
+
+# Match canonical forecast-lead tokens like ``f000.subset.grib2`` or
+# ``gfs_f003.grib2`` so ``process_init`` always orders step files by numeric
+# lead even if callers supply unsorted paths.
+_GRIB_LEAD_RE = re.compile(r"(?:^|[._-])f(\d+)(?:[._-]|$)")
+
+
+def _grib_sort_key(idx: int, path: Path) -> tuple[int, int, int]:
+    match = _GRIB_LEAD_RE.search(path.name)
+    if match is not None:
+        return (0, int(match.group(1)), idx)
+    return (1, 0, idx)
 
 
 def _open_hypercubes(grib_path: Path) -> list[xr.Dataset]:
@@ -146,28 +160,46 @@ def process_init(
     if not grib_paths:
         raise ValueError("no GRIB files supplied")
 
+    ordered_paths = [
+        p
+        for _, p in sorted(
+            enumerate(grib_paths), key=lambda pair: _grib_sort_key(pair[0], pair[1])
+        )
+    ]
+
     # Bucket renamed hypercubes by (sorted data_vars, sorted non-step dims).
+    # Collect decoded results in deterministic ``ordered_paths`` index order
+    # (never ``as_completed`` completion order) so duplicate-step resolution
+    # via ``sortby("step").drop_duplicates("step", keep="last")`` is identical
+    # across ``workers > 1`` and ``workers == 1``.
     buckets: "OrderedDict[tuple[tuple[str, ...], tuple[str, ...]], list[xr.Dataset]]" = OrderedDict()
-    workers = max(1, min(workers, len(grib_paths)))
+    workers = max(1, min(workers, len(ordered_paths)))
     bar_kwargs = dict(
         desc=f"[{adapter.name}] {out_path.stem}",
         unit="file",
         disable=not sys.stderr.isatty(),
         leave=False,
-        total=len(grib_paths),
+        total=len(ordered_paths),
     )
+    decoded_by_idx: list[list[tuple[tuple[str, ...], tuple[str, ...], xr.Dataset]]] = [
+        [] for _ in range(len(ordered_paths))
+    ]
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            futures = [
-                ex.submit(_decode_one_grib, (p, adapter, bbox)) for p in grib_paths
-            ]
-            for fut in tqdm(as_completed(futures), **bar_kwargs):
-                for vars_sig, dim_sig, renamed in fut.result():
-                    buckets.setdefault((vars_sig, dim_sig), []).append(renamed)
+            future_to_idx = {
+                ex.submit(_decode_one_grib, (p, adapter, bbox)): idx
+                for idx, p in enumerate(ordered_paths)
+            }
+            for fut in tqdm(as_completed(future_to_idx), **bar_kwargs):
+                decoded_by_idx[future_to_idx[fut]] = fut.result()
     else:
-        for p in tqdm(grib_paths, **bar_kwargs):
-            for vars_sig, dim_sig, renamed in _decode_one_grib((p, adapter, bbox)):
-                buckets.setdefault((vars_sig, dim_sig), []).append(renamed)
+        for idx, p in enumerate(tqdm(ordered_paths, **bar_kwargs)):
+            decoded_by_idx[idx] = _decode_one_grib((p, adapter, bbox))
+
+    for decoded in decoded_by_idx:
+        for vars_sig, dim_sig, renamed in decoded:
+            buckets.setdefault((vars_sig, dim_sig), []).append(renamed)
+    decoded_by_idx.clear()
 
     merger = getattr(adapter, "merge_hypercubes", None)
     if merger is not None:
@@ -178,10 +210,11 @@ def process_init(
             merged = xr.concat(
                 ds_list, dim="step", coords="minimal", compat="override", join="outer"
             ).sortby("step")
-            # ECMWF ships some accumulated/min/max records (e.g. mx2t3 at step=3h)
-            # in both the f000 preview and the canonical step file. Keep the last
-            # occurrence per step; meteorological semantics make the values
-            # identical, but the later forecast pass is the authoritative one.
+            # ECMWF f000 can ship zero-filled min/max previews (e.g. mx2t3/mn2t3
+            # labelled step=3h) alongside the canonical f003 step file. Because
+            # inputs are collected in ascending lead order and sortby("step")
+            # uses stable np.lexsort, keep="last" deterministically selects the
+            # canonical later step file over any earlier preview.
             if "step" in merged.dims:
                 merged = merged.drop_duplicates("step", keep="last")
             # Drop per-bucket valid_time; rebuilt on the merged step axis below

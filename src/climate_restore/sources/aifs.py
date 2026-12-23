@@ -20,7 +20,13 @@ fields appear in a future stream (``oper`` vs ``scda`` vs ``enfo``).
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
 from typing import ClassVar
+
+import cfgrib
+import numpy as np
+import xarray as xr
 
 from climate_restore.rules import (
     DimRenameRule,
@@ -34,6 +40,8 @@ from climate_restore.sources.base import BaseAdapter
 from climate_restore.sources.registry import register
 
 __all__ = ["AifsAdapter"]
+
+_CANONICAL_LEAD_RE = re.compile(r"f(\d+)\.subset\.grib2")
 
 
 @register("ifs-hres")
@@ -72,3 +80,31 @@ class AifsAdapter(BaseAdapter):
         "mostUnstableParcel": PassthroughRule(),
         "nominalTop": StepTypeSuffixRule(),
     }
+
+    def open_hypercubes(self, path: Path) -> list[xr.Dataset]:
+        """Drop cross-lead preview hypercubes from canonical ``fNNN.subset.grib2`` files.
+
+        ECMWF ``f000.subset.grib2`` ships zero-filled ``mn2t3`` / ``mx2t3``
+        previews labelled ``step=3h`` alongside the ``step=0h`` analysis fields.
+        Filtering to the file's canonical lead ensures those ``0.0 K`` previews
+        cannot overwrite ``f003`` or leak into partial inits missing ``f003``.
+        Non-canonical filenames pass through unchanged.
+        """
+        datasets = cfgrib.open_datasets(str(path), backend_kwargs={"indexpath": ""})
+        match = _CANONICAL_LEAD_RE.fullmatch(path.name)
+        if match is None:
+            return datasets
+        lead = np.timedelta64(int(match.group(1)), "h")
+        result: list[xr.Dataset] = []
+        for ds in datasets:
+            if "step" not in ds.coords:
+                result.append(ds)
+                continue
+            selected = ds.step.values == lead
+            if not np.any(selected):
+                ds.close()
+                continue
+            if "step" in ds.dims:
+                ds = ds.isel(step=np.flatnonzero(selected))
+            result.append(ds)
+        return result
